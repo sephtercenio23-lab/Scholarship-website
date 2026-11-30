@@ -195,7 +195,7 @@ test("saved approval statuses and audit details display current titles without r
   context.runPage = () => {};
   vm.runInContext(readFileSync("PU scholarship system/js/audit-log.js", "utf8"), context);
   for (const [role, original, title, expectedStatus] of [
-    ["president", "President", "Director of Academic Services", "Review by Director of Academic Services"],
+    ["president", "President", "Director of Academic Services", "Reviewed by Director of Academic Services"],
     ["executive_president", "Executive President", "University President", "Approved by University President"],
   ]) {
     const status = `Approved by ${original}`;
