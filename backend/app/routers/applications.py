@@ -180,10 +180,27 @@ def export_row_values(app):
     ]
 
 
+def sort_by_scholarship_type(applications):
+    """Sort scholars by scholarship type (catalog order), then name and code."""
+    order = {name: index for index, name in enumerate(SCHOLARSHIP_TYPES)}
+
+    def sort_key(app):
+        scholarship_type = app.get("scholarshipType") or app.get("scholarship_type") or ""
+        return (
+            order.get(scholarship_type, len(order)),
+            scholarship_type,
+            str(app.get("studentName") or app.get("student_name") or "").lower(),
+            app.get("code") or "",
+        )
+
+    return sorted(applications or [], key=sort_key)
+
+
 CERTIFICATION_TITLE = "APPROVED BY:"
 # Signature images sit above the approver's name. They are scaled to this width and
 # keep the handwriting's aspect ratio (the images are pre-cropped to their ink).
-SIGNATURE_WIDTH_PX = 96
+# 60 px (~0.6 inch) keeps the signature readable without dominating the sheet.
+SIGNATURE_WIDTH_PX = 60
 CSV_SIGNATURE_MARKER = "[SIGNATURE]"
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -245,6 +262,7 @@ def export_certification_rows(applications):
 
 def build_application_workbook(applications):
     """Excel workbook for approved scholars, including the signature certification."""
+    applications = sort_by_scholarship_type(applications)
     rows = [export_row_values(app) for app in applications]
     images, row_heights = append_certification(rows, applications)
     return build_xlsx(list(EXPORT_HEADERS), rows, images=images, row_heights=row_heights)
@@ -349,6 +367,7 @@ def prepare_application_export(
                 ]
             else:
                 applications = [app for app in applications if evaluator_filter in app["evaluators"]]
+        applications = sort_by_scholarship_type(applications)
         # Exporting is a read-only record of the approved scholars; the finance send
         # (done automatically after the third approval) is what moves the status.
         audit(
@@ -378,6 +397,15 @@ def finance_file_name(applications, correction=False):
     return f"{kind}-{term_part}-{date_part}.xlsx"
 
 
+def approved_scholars_for_term(conn, term_id):
+    """Load all fully approved, non-deleted scholars for this term."""
+    return load_applications(
+        conn,
+        "a.deleted_at is null and a.term_id = %s and " + APPROVED_STATUS_SQL,
+        (term_id,),
+    )
+
+
 def send_scholars_to_finance(conn, user, applications, correction=False):
     """Email the approved scholars (or a correction list) to Finance as an Excel file.
 
@@ -386,6 +414,7 @@ def send_scholars_to_finance(conn, user, applications, correction=False):
     """
     if not applications:
         return None
+    applications = sort_by_scholarship_type(applications)
     to_address = get_settings().finance_email
     filename = finance_file_name(applications, correction)
     workbook = build_application_workbook(applications)
@@ -935,12 +964,21 @@ def update_status(app_id: str, body: StatusIn, request: Request):
                 f"Remarks: {remarks}",
             )
         elif is_final:
-            # Third approval complete: email the scholar (or the correction list) to
-            # Finance, then move the application to Sent to Finance and clear the flag.
+            # Third approval complete: email the approved scholars (or the correction
+            # list) to Finance, then move the application to Sent to Finance and clear
+            # the flag. A normal approval sends every approved scholar for the term
+            # in one Excel file, not just the one approved last.
             correction = bool(row.get("changed_after_finance"))
             approved_application = application_out(conn, load_application(conn, row["id"]))
+            finance_applications = (
+                [approved_application]
+                if correction
+                else approved_scholars_for_term(conn, row["term_id"])
+            )
+            if not any(app.get("code") == approved_application.get("code") for app in finance_applications):
+                raise RuntimeError("The approved scholar is missing from the Finance list.")
             finance = send_scholars_to_finance(
-                conn, user, [approved_application], correction=correction
+                conn, user, finance_applications, correction=correction
             )
             conn.execute(
                 """
