@@ -537,6 +537,7 @@ class RegressionTests(unittest.TestCase):
     def test_final_approval_sends_scholar_to_finance_and_notifies_staff(self):
         conn = Mock()
         row = {
+            "term_id": uuid4(),
             "id": uuid4(),
             "code": "APP-00001",
             "status": "Under Evaluation",
@@ -551,6 +552,10 @@ class RegressionTests(unittest.TestCase):
         user = {"id": uuid4(), "full_name": "Executive One", "role": "executive_president"}
         current = {"approvals": {"staff": {"by": "Staff"}, "president": {"by": "President"}}}
         approved = {"code": "APP-00001", "approvals": current["approvals"]}
+        earlier_scholars = [
+            {"code": "APP-00002", "status": "Sent to Finance", "scholarshipType": "4Ps Scholarship"},
+            {"code": "APP-00003", "status": "Sent to Finance", "scholarshipType": "Academic Scholarship"},
+        ]
         notified = []
         history = []
         audits = []
@@ -562,6 +567,7 @@ class RegressionTests(unittest.TestCase):
             patch.object(applications, "ensure_editable"),
             patch.object(applications, "application_out", side_effect=[current, approved, approved]),
             patch.object(applications, "load_application", return_value=row),
+            patch.object(applications, "load_applications", return_value=[*earlier_scholars, approved]) as load_all,
             patch.object(applications, "notify", side_effect=lambda c, ids, app_id, msg, kind="student": notified.append((list(ids), msg, kind))),
             patch.object(applications, "add_history", side_effect=lambda c, app_id, status, event, actor, remarks="": history.append((status, event))),
             patch.object(applications, "queue_email"),
@@ -579,8 +585,13 @@ class RegressionTests(unittest.TestCase):
                 str(row["id"]), StatusIn(status="Approved", remarks="", discountPercent=50), Mock()
             )
 
-        # The Excel file is emailed to Finance for the scholar that just got the third approval.
-        self.assertEqual(finance_calls, [([approved], False)])
+        # The latest Finance list includes previous scholars from the same term.
+        self.assertEqual(finance_calls, [([*earlier_scholars, approved], False)])
+        load_all.assert_called_once_with(
+            conn,
+            "a.deleted_at is null and a.term_id = %s and " + applications.APPROVED_STATUS_SQL,
+            (row["term_id"],),
+        )
         self.assertIn(("Approved by Executive President", "executive_approved"), history)
         self.assertIn(("Sent to Finance", "finance_sent"), history)
         updates = [
@@ -892,6 +903,7 @@ class RegressionTests(unittest.TestCase):
         self.assertIn("xl/drawings/drawing1.xml", names)
         self.assertIn("xl/worksheets/_rels/sheet1.xml.rels", names)
         self.assertEqual(drawing.count("<xdr:oneCellAnchor>"), 3)
+        self.assertEqual(drawing.count('<xdr:ext cx="571500"'), 3)  # 60 pixels in EMUs
         # Names in capital letters, the role below the name, and the CSS Office for staff.
         self.assertIn("APPROVED BY:", sheet)
         self.assertIn("JUAN DELA CRUZ", sheet)
@@ -973,6 +985,30 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(details["recipient"], "zyren.ynalvez.ihs@panpacificu.edu.ph")
         self.assertEqual(details["format"], "xlsx")
         self.assertEqual(details["codes"], ["APP-00001"])
+
+    def test_finance_attachment_contains_all_scholars_sorted_by_type(self):
+        conn = Mock()
+        user = {"id": uuid4(), "full_name": "Executive One", "role": "executive_president"}
+        scholars = [self.export_application() for _ in range(3)]
+        for app, code, name, scholarship in zip(
+            scholars,
+            ("APP-00003", "APP-00002", "APP-00001"),
+            ("Zelda", "Bea", "Alice"),
+            ("4Ps Scholarship", "Academic Scholarship", "Academic Scholarship"),
+        ):
+            app.update(code=code, studentName=name, scholarshipType=scholarship)
+        with (
+            patch.object(applications, "queue_email") as queue,
+            patch.object(applications, "audit") as audit_mock,
+            patch.object(applications, "mail_configured", return_value=True),
+        ):
+            applications.send_scholars_to_finance(conn, user, scholars)
+        attachment = queue.call_args.kwargs["attachments"][0]
+        with ZipFile(BytesIO(attachment["content"])) as archive:
+            sheet = archive.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        self.assertLess(sheet.index("APP-00001"), sheet.index("APP-00002"))
+        self.assertLess(sheet.index("APP-00002"), sheet.index("APP-00003"))
+        self.assertEqual(audit_mock.call_args.args[5]["codes"], ["APP-00001", "APP-00002", "APP-00003"])
 
     def test_send_scholars_to_finance_uses_the_correction_subject(self):
         conn = Mock()
@@ -1399,6 +1435,7 @@ class RegressionTests(unittest.TestCase):
     def test_encoded_discount_survives_president_approval_and_notifies_on_final_approval(self):
         conn = Mock()
         row = {
+            "term_id": uuid4(),
             "id": uuid4(),
             "code": "APP-00011",
             "status": "Endorsed by Staff",
@@ -1432,7 +1469,7 @@ class RegressionTests(unittest.TestCase):
         conn.reset_mock()
         row["status"] = "Approved by President"
         exec_user = {"id": uuid4(), "full_name": "President One", "role": "executive_president"}
-        approvals_after_pres = {"approvals": {"staff": {"by": "Ralph"}, "president": {"by": "Director One"}}}
+        approvals_after_pres = {"code": row["code"], "approvals": {"staff": {"by": "Ralph"}, "president": {"by": "Director One"}}}
         notified = []
         with (
             patch.object(applications, "transaction", side_effect=lambda: transaction(conn)),
@@ -1441,6 +1478,7 @@ class RegressionTests(unittest.TestCase):
             patch.object(applications, "ensure_editable"),
             patch.object(applications, "application_out", side_effect=[approvals_after_pres, approvals_after_pres, approvals_after_pres]),
             patch.object(applications, "load_application", return_value=row),
+            patch.object(applications, "load_applications", return_value=[approvals_after_pres]),
             patch.object(applications, "notify", side_effect=lambda c, ids, app_id, msg, kind="student": notified.append((kind, msg))),
             patch.object(applications, "add_history"),
             patch.object(applications, "queue_email"),
